@@ -23,11 +23,12 @@ func newUpdateChecker() *update.Checker {
 
 // CheckForUpdates performs a manual update check and displays its result.
 func CheckForUpdates() (bool, error) {
-	info, err := newUpdateChecker().Check(false)
+	checker := newUpdateChecker()
+	info, err := checker.Check(false)
 	if err != nil {
 		return false, err
 	}
-	if err := update.DisplayUpdate(info, BinaryName, "table"); err != nil {
+	if err := update.DisplayUpdate(info, BinaryName, "table", checker.Config.InstallCommand); err != nil {
 		return false, err
 	}
 	return info.UpdateAvailable, nil
