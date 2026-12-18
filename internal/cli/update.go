@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	fleetcmd "github.com/dl-alexandre/Apple-Map-Server-CLI/internal/fleetcmd"
 	"github.com/dl-alexandre/cli-tools/update"
 )
 
@@ -35,7 +36,12 @@ func CheckForUpdates() (bool, error) {
 }
 
 // AutoUpdateCheck performs a non-blocking background update check.
-func AutoUpdateCheck() { newUpdateChecker().AutoCheck() }
+func AutoUpdateCheck() {
+	if !fleetcmd.AllowNotice() {
+		return
+	}
+	newUpdateChecker().AutoCheck()
+}
 
 // ClearUpdateCache removes the cache file used by cli-tools/update.
 func ClearUpdateCache() error {

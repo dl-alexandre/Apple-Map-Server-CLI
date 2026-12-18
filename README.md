@@ -58,6 +58,7 @@ ams geocode --limit 3 "1 Infinite Loop, Cupertino, CA"
 ams geocode --file queries.txt --limit 3
 ams geocode --file queries.txt --json
 ams geocode --file queries.txt --concurrency 8
+ams geocode --file addresses.csv --csv --output results.csv
 ams reverse 37.3317,-122.0301
 ams reverse 37.3317,-122.0301 --limit 3
 ams reverse 37.3317,-122.0301 --json
@@ -73,7 +74,7 @@ ams search --region "37.8,-122.4,37.7,-122.5" --category fuel "gas stations"
 
 - `help [command]` Show help for a command
 - `auth token [--raw|--json]` Exchange JWT for an access token
-- `geocode [--json] [--limit N] [--file <path>] [--concurrency N] <address>` Geocode an address
+- `geocode [--json|--csv] [--limit N] [--file <path>] [--output <path>] [--concurrency N] <address>` Geocode one address or a batch
 - `reverse <lat>,<lon> [--limit N] [--json]` Reverse geocode coordinates
 - `directions <origin> <destination> [--mode <transport>] [--eta] [--json]` Get directions between locations
 - `search [--near "lat,lng"] [--region "n,e,s,w"] [--near-address <addr>] [--no-cache] [--limit N] [--category <cat>] [--json] <query>` Search for places and POIs
@@ -230,7 +231,7 @@ Combine search and snapshot in one powerful command. Search for a place and auto
 ```bash
 ams unified "Golden Gate Bridge"
 ams unified "coffee shops" --near "37.7749,-122.4194"
-ams unified "restaurants" --near-address "San Francisco" --zoom 14 --output sf.png
+ams unified "restaurants" --near "37.7749,-122.4194" --zoom 14 --output sf.png
 ```
 
 **How it works:**
@@ -304,11 +305,20 @@ ams search <TAB>   # Show search subcommands and flags
 
 ## Batch Geocode
 
-When `--file` is used with `--json`, output is JSONL with one object per input.
+Text files contain one address per line; blank lines and lines starting with `#` are ignored. CSV files are detected by the `.csv` extension and must contain a `query`, `address`, or `input` column. Headerless, single-column CSV is also accepted.
 
 ```bash
+# Text input, JSON Lines output (one object per input)
 ams geocode --file queries.txt --json
+
+# CSV input and normalized CSV output on stdout
+ams geocode --file addresses.csv --csv
+
+# Save CSV output atomically to a separate file
+ams geocode --file addresses.csv --csv --output geocoded.csv
 ```
+
+CSV output has `input,status,error,formatted_address,latitude,longitude,result_json` columns and emits one row per geocoding result. Inputs with no results still get a row; failed requests produce an error row and make the command exit with code `1`. Results stay in input order even with concurrent requests. `--output` can also save JSON Lines or text output, and it refuses to overwrite the input file. Batches are limited to 10,000 queries by default; adjust with `--max-queries`. Each query is limited to 4,096 bytes and concurrency must be between 1 and 128.
 
 ## Exit Codes
 
