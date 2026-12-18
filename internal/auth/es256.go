@@ -4,14 +4,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/dl-alexandre/cli-tools/appleauth"
 )
 
 // ES256Signer handles ES256 (ECDSA P-256 with SHA-256) JWT signing for Apple Maps Server API
@@ -177,38 +177,5 @@ func (s *ES256Signer) signES256(data []byte) ([]byte, error) {
 
 // parsePrivateKey parses a private key from PEM or PKCS#8 format
 func parsePrivateKey(data []byte) (*ecdsa.PrivateKey, error) {
-	// Try PEM format first
-	block, _ := pem.Decode(data)
-	if block != nil {
-		// Try PKCS#8
-		if block.Type == "PRIVATE KEY" {
-			key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-			if err != nil {
-				return nil, fmt.Errorf("parsing PKCS#8: %w", err)
-			}
-			ecKey, ok := key.(*ecdsa.PrivateKey)
-			if !ok {
-				return nil, fmt.Errorf("key is not ECDSA (required for ES256)")
-			}
-			return ecKey, nil
-		}
-
-		// Try EC private key format
-		if block.Type == "EC PRIVATE KEY" {
-			return x509.ParseECPrivateKey(block.Bytes)
-		}
-	}
-
-	// Try raw PKCS#8 (binary)
-	key, err := x509.ParsePKCS8PrivateKey(data)
-	if err == nil {
-		ecKey, ok := key.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("key is not ECDSA (required for ES256)")
-		}
-		return ecKey, nil
-	}
-
-	// Try raw EC private key
-	return x509.ParseECPrivateKey(data)
+	return appleauth.ParsePrivateKey(data)
 }

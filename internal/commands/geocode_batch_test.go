@@ -2,8 +2,10 @@ package commands
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +28,138 @@ func TestReadQueries(t *testing.T) {
 	}
 	if queries[0] != "first" || queries[1] != "second" || queries[2] != "third" {
 		t.Fatalf("unexpected queries: %#v", queries)
+	}
+}
+
+func TestReadCSVQueriesFixture(t *testing.T) {
+	file, err := os.Open("testdata/geocode_queries.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	queries, err := readBatchQueries("testdata/geocode_queries.csv", file, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"1 Infinite Loop, Cupertino", "1600 Amphitheatre Parkway, Mountain View"}
+	if len(queries) != len(want) {
+		t.Fatalf("read %d queries, want %d: %#v", len(queries), len(want), queries)
+	}
+	for i := range want {
+		if queries[i] != want[i] {
+			t.Errorf("query %d = %q, want %q", i, queries[i], want[i])
+		}
+	}
+}
+
+func TestReadCSVQueriesRequiresAddressColumn(t *testing.T) {
+	_, err := readCSVQueries(strings.NewReader("id,city\n1,Cupertino\n"), 10)
+	if err == nil || !strings.Contains(err.Error(), "query, address, or input") {
+		t.Fatalf("expected missing query column error, got %v", err)
+	}
+}
+
+func TestReadQueriesEnforcesMaximum(t *testing.T) {
+	_, err := readQueriesWithLimit(strings.NewReader("one\ntwo\n"), 1)
+	if err == nil || !strings.Contains(err.Error(), "maximum of 1") {
+		t.Fatalf("expected max query error, got %v", err)
+	}
+}
+
+func TestGeocodeBatchCSVOutputMatchesFixture(t *testing.T) {
+	setupGeocodeBatchStubs(t)
+	geocodeRequest = func(_ *httpclient.Client, _, query string) (int, []byte, error) {
+		if strings.HasPrefix(query, "1 Infinite Loop") {
+			return http.StatusOK, []byte(`{"results":[{"formattedAddress":"1 Infinite Loop, Cupertino, CA","coordinate":{"latitude":37.3317,"longitude":-122.0301},"name":"Apple"}]}`), nil
+		}
+		return http.StatusOK, []byte(`{"results":[]}`), nil
+	}
+	t.Cleanup(func() { geocodeRequest = doGeocodeRequest })
+
+	cmd := NewGeocodeCommand()
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	code := cmd.Run([]string{"--file", "testdata/geocode_queries.csv", "--csv"}, stdout, stderr)
+	if code != ExitSuccess {
+		t.Fatalf("expected exit %d, got %d; stderr=%s", ExitSuccess, code, stderr.String())
+	}
+	want, err := os.ReadFile("testdata/geocode_results.golden.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stdout.String() != string(want) {
+		t.Fatalf("CSV output differs from fixture\ngot:\n%s\nwant:\n%s", stdout.String(), want)
+	}
+}
+
+func TestGeocodeBatchCSVWritesAtomicOutputFile(t *testing.T) {
+	setupGeocodeBatchStubs(t)
+	outputPath := filepath.Join(t.TempDir(), "results.csv")
+	cmd := NewGeocodeCommand()
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	code := cmd.Run([]string{"--file", "testdata/geocode_queries.csv", "--csv", "--output", outputPath}, stdout, stderr)
+	if code != ExitSuccess {
+		t.Fatalf("expected exit %d, got %d; stderr=%s", ExitSuccess, code, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected file output to leave stdout empty, got %q", stdout.String())
+	}
+	contents, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(contents), "input,status,error,formatted_address,latitude,longitude,result_json\n") {
+		t.Fatalf("unexpected CSV file output: %q", contents)
+	}
+}
+
+func TestGeocodeBatchCSVKeepsFailureRows(t *testing.T) {
+	setupGeocodeBatchStubs(t)
+	geocodeRequest = func(_ *httpclient.Client, _, query string) (int, []byte, error) {
+		if strings.HasPrefix(query, "1 Infinite Loop") {
+			return http.StatusTooManyRequests, []byte(`{"error":"rate limited"}`), nil
+		}
+		return http.StatusOK, []byte(`{"results":[]}`), nil
+	}
+	t.Cleanup(func() { geocodeRequest = doGeocodeRequest })
+
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	code := NewGeocodeCommand().Run([]string{"--file", "testdata/geocode_queries.csv", "--csv"}, stdout, stderr)
+	if code != ExitRuntimeError {
+		t.Fatalf("expected exit %d, got %d", ExitRuntimeError, code)
+	}
+	rows, err := csv.NewReader(strings.NewReader(stdout.String())).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || rows[1][1] != "429" || rows[1][2] != "status 429" || rows[2][1] != "200" {
+		t.Fatalf("expected both success and failure rows, got %#v", rows)
+	}
+}
+
+func TestGeocodeBatchDoesNotOverwriteInput(t *testing.T) {
+	setupGeocodeBatchStubs(t)
+	var requests atomic.Int32
+	geocodeRequest = func(_ *httpclient.Client, _, _ string) (int, []byte, error) {
+		requests.Add(1)
+		return http.StatusOK, []byte(`{"results":[]}`), nil
+	}
+	t.Cleanup(func() { geocodeRequest = doGeocodeRequest })
+
+	path, err := filepath.Abs("testdata/geocode_queries.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	code := NewGeocodeCommand().Run([]string{"--file", path, "--csv", "--output", path}, stdout, stderr)
+	if code != ExitUsageError || requests.Load() != 0 {
+		t.Fatalf("input overwrite was not blocked before API requests: exit=%d calls=%d stderr=%q", code, requests.Load(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "must differ") {
+		t.Fatalf("expected overwrite error, got %q", stderr.String())
 	}
 }
 

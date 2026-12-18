@@ -54,9 +54,12 @@ type AuthJWTCLI struct {
 }
 
 type GeocodeCLI struct {
+	CSV         bool     `help:"Write batch results as CSV"`
+	Output      string   `help:"Save batch output to a file"`
+	MaxQueries  int      `default:"10000" help:"Maximum number of batch queries"`
 	JSON        bool     `help:"Output raw JSON response"`
 	Limit       int      `default:"5" help:"Maximum number of results to display"`
-	File        string   `help:"Path to file with one query per line"`
+	File        string   `help:"Path to text or CSV input"`
 	Concurrency int      `default:"4" help:"Number of concurrent requests"`
 	Query       []string `arg:"" optional:"" name:"address" help:"Address to geocode"`
 }
@@ -351,6 +354,9 @@ func legacyInvocation(command string, c *CLI) (string, []string) {
 	case "geocode":
 		args := append(boolFlag("json", c.Geocode.JSON), intFlag("limit", c.Geocode.Limit)...)
 		args = append(args, flag("file", c.Geocode.File)...)
+		args = append(args, boolFlag("csv", c.Geocode.CSV)...)
+		args = append(args, flag("output", c.Geocode.Output)...)
+		args = append(args, intFlag("max-queries", c.Geocode.MaxQueries)...)
 		args = append(args, intFlag("concurrency", c.Geocode.Concurrency)...)
 		return "geocode", append(args, c.Geocode.Query...)
 	case "reverse":

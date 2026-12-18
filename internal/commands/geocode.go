@@ -21,9 +21,9 @@ import (
 )
 
 const geocodeUsage = `Usage:
-  ams geocode [--json] [--limit N] [--file <path>] [--concurrency N] <address>
+  ams geocode [--json|--csv] [--limit N] [--file <path>] [--output <path>] [--concurrency N] <address>
 
-Geocode an address.
+Geocode one address or process a text/CSV batch file.
 `
 
 var geocodeRequest = doGeocodeRequest
@@ -32,15 +32,18 @@ var progressEnabled = defaultProgressEnabled
 func NewGeocodeCommand() Command {
 	return Command{
 		Name:      "geocode",
-		UsageLine: "geocode [--json] [--limit N] [--file <path>] [--concurrency N] <address>",
-		Summary:   "Geocode an address",
+		UsageLine: "geocode [--json|--csv] [--limit N] [--file <path>] [--output <path>] [--concurrency N] <address>",
+		Summary:   "Geocode an address or a batch file",
 		Usage:     geocodeUsage,
 		Run: func(args []string, stdout, stderr io.Writer) int {
 			var options struct {
-				JSON        bool     `help:"Output raw JSON response"`
+				JSON        bool     `help:"Output JSON; batches use JSON Lines"`
+				CSV         bool     `help:"Write batch results as CSV"`
 				Limit       int      `default:"5"`
-				File        string   `help:"Path to file with one query per line"`
+				File        string   `help:"Path to a text file or CSV with a query/address column"`
+				Output      string   `help:"Write batch output to this file instead of stdout"`
 				Concurrency int      `default:"4"`
+				MaxQueries  int      `default:"10000" help:"Maximum number of input queries to process"`
 				Query       []string `arg:"" optional:"" name:"address"`
 			}
 			if err := parseOptions(args, &options); err != nil {
@@ -64,6 +67,21 @@ func NewGeocodeCommand() Command {
 				fmt.Fprint(stderr, geocodeUsage)
 				return ExitUsageError
 			}
+			if options.Concurrency > 128 {
+				fmt.Fprintln(stderr, "concurrency cannot exceed 128")
+				fmt.Fprint(stderr, geocodeUsage)
+				return ExitUsageError
+			}
+			if options.MaxQueries < 1 {
+				fmt.Fprintln(stderr, "max-queries must be at least 1")
+				fmt.Fprint(stderr, geocodeUsage)
+				return ExitUsageError
+			}
+			if options.JSON && options.CSV {
+				fmt.Fprintln(stderr, "--json and --csv cannot be used together")
+				fmt.Fprint(stderr, geocodeUsage)
+				return ExitUsageError
+			}
 
 			if options.File != "" && len(options.Query) > 0 {
 				fmt.Fprintln(stderr, "geocode does not accept address arguments when --file is set")
@@ -73,6 +91,16 @@ func NewGeocodeCommand() Command {
 
 			if options.File == "" && len(options.Query) == 0 {
 				fmt.Fprintln(stderr, "geocode requires an address")
+				fmt.Fprint(stderr, geocodeUsage)
+				return ExitUsageError
+			}
+			if options.Output != "" && options.File == "" {
+				fmt.Fprintln(stderr, "--output requires --file")
+				fmt.Fprint(stderr, geocodeUsage)
+				return ExitUsageError
+			}
+			if options.CSV && options.File == "" {
+				fmt.Fprintln(stderr, "--csv is only available with --file")
 				fmt.Fprint(stderr, geocodeUsage)
 				return ExitUsageError
 			}
@@ -107,7 +135,7 @@ func NewGeocodeCommand() Command {
 			}
 
 			if options.File != "" {
-				return runGeocodeBatch(options.File, options.Limit, options.Concurrency, options.JSON, token.Value, client, stdout, stderr)
+				return runGeocodeBatch(options.File, options.Limit, options.Concurrency, options.JSON, options.CSV, options.Output, options.MaxQueries, token.Value, client, stdout, stderr)
 			}
 
 			query := strings.Join(options.Query, " ")
@@ -144,35 +172,28 @@ func NewGeocodeCommand() Command {
 	}
 }
 
-func runGeocodeBatch(path string, limit int, concurrency int, jsonOut bool, token string, client *httpclient.Client, stdout, stderr io.Writer) int {
-	// Validate path to prevent directory traversal - path must be within current directory or absolute
-	cleanPath := filepath.Clean(path)
-	if strings.Contains(cleanPath, "..") {
-		fmt.Fprintf(stderr, "Error: path contains invalid characters: %s\n", path)
-		return ExitUsageError
-	}
-
-	file, err := os.Open(cleanPath) // #nosec G304 - path is cleaned and validated above
+func runGeocodeBatch(path string, limit, concurrency int, jsonOut, csvOut bool, outputPath string, maxQueries int, token string, client *httpclient.Client, stdout, stderr io.Writer) int {
+	file, cleanPath, err := openBatchInput(path)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		fmt.Fprint(stderr, geocodeUsage)
 		return ExitUsageError
 	}
 	defer file.Close()
+	if err := validateBatchOutputPath(cleanPath, file, outputPath); err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsageError
+	}
 
-	queries, err := readQueries(file)
+	queries, err := readBatchQueries(cleanPath, file, maxQueries)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		fmt.Fprint(stderr, geocodeUsage)
 		return ExitUsageError
 	}
 
-	if len(queries) == 0 {
-		return ExitSuccess
-	}
-
 	var bar *progressbar.ProgressBar
-	if progressEnabled(jsonOut, stdout, stderr) {
+	if len(queries) > 0 && progressEnabled(jsonOut, stdout, stderr) {
 		bar = progressbar.NewOptions(len(queries),
 			progressbar.OptionSetWriter(stderr),
 			progressbar.OptionSetDescription("geocode"),
@@ -183,9 +204,12 @@ func runGeocodeBatch(path string, limit int, concurrency int, jsonOut bool, toke
 
 	jobs := make(chan geocodeJob)
 	results := make(chan geocodeResult)
-
 	var wg sync.WaitGroup
-	for i := 0; i < concurrency; i++ {
+	workerCount := concurrency
+	if workerCount > len(queries) {
+		workerCount = len(queries)
+	}
+	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -195,7 +219,6 @@ func runGeocodeBatch(path string, limit int, concurrency int, jsonOut bool, toke
 			}
 		}()
 	}
-
 	go func() {
 		for idx, query := range queries {
 			jobs <- geocodeJob{idx: idx, query: query}
@@ -206,54 +229,132 @@ func runGeocodeBatch(path string, limit int, concurrency int, jsonOut bool, toke
 	}()
 
 	collected := make([]geocodeResult, len(queries))
-	for res := range results {
-		collected[res.idx] = res
+	for result := range results {
+		if result.idx < 0 || result.idx >= len(collected) {
+			continue
+		}
+		collected[result.idx] = result
 		if bar != nil {
 			_ = bar.Add(1)
 		}
 	}
-
 	if bar != nil {
 		_ = bar.Finish()
 	}
 
-	hasFailure := false
-	for _, res := range collected {
-		if jsonOut {
-			if res.err != nil {
+	var rendered bytes.Buffer
+	var hasFailure bool
+	if csvOut {
+		hasFailure, err = writeGeocodeCSV(&rendered, collected)
+	} else if jsonOut {
+		for _, result := range collected {
+			switch {
+			case result.err != nil:
 				hasFailure = true
-				_ = writeJSONLine(stdout, res.query, nil, res.err.Error(), 0)
-				continue
-			}
-			if res.status < 200 || res.status > 299 {
+				err = writeJSONLine(&rendered, result.query, nil, result.err.Error(), 0)
+			case result.status < 200 || result.status > 299:
 				hasFailure = true
-				_ = writeJSONLine(stdout, res.query, nil, fmt.Sprintf("status %d", res.status), res.status)
-				continue
+				err = writeJSONLine(&rendered, result.query, nil, fmt.Sprintf("status %d", result.status), result.status)
+			default:
+				err = writeJSONLine(&rendered, result.query, result.body, "", result.status)
 			}
-			_ = writeJSONLine(stdout, res.query, res.body, "", res.status)
-			continue
+			if err != nil {
+				break
+			}
 		}
-
-		fmt.Fprintf(stdout, "input: %s\n", res.query)
-		if res.err != nil {
-			hasFailure = true
-			fmt.Fprintf(stdout, "error: %s\n", res.err)
-			continue
-		}
-		if res.status < 200 || res.status > 299 {
-			hasFailure = true
-			fmt.Fprintf(stdout, "error: status %d\n", res.status)
-			continue
-		}
-		if !writeGeocodeTable(stdout, res.body, limit) {
-			fmt.Fprintln(stdout, string(res.body))
+	} else {
+		for _, result := range collected {
+			if _, err = fmt.Fprintf(&rendered, "input: %s\n", result.query); err != nil {
+				break
+			}
+			if result.err != nil {
+				hasFailure = true
+				_, err = fmt.Fprintf(&rendered, "error: %s\n", result.err)
+			} else if result.status < 200 || result.status > 299 {
+				hasFailure = true
+				_, err = fmt.Fprintf(&rendered, "error: status %d\n", result.status)
+			} else if !writeGeocodeTable(&rendered, result.body, limit) {
+				_, err = fmt.Fprintln(&rendered, string(result.body))
+			}
+			if err != nil {
+				break
+			}
 		}
 	}
-
+	if err != nil {
+		fmt.Fprintf(stderr, "failed to format batch results: %v\n", err)
+		return ExitRuntimeError
+	}
+	if err := writeBatchOutput(cleanPath, file, outputPath, stdout, rendered.Bytes()); err != nil {
+		fmt.Fprintf(stderr, "failed to write batch output: %v\n", err)
+		return ExitRuntimeError
+	}
 	if hasFailure {
 		return ExitRuntimeError
 	}
 	return ExitSuccess
+}
+
+func validateBatchOutputPath(inputPath string, input *os.File, outputPath string) error {
+	if outputPath == "" {
+		return nil
+	}
+	outputPath = filepath.Clean(outputPath)
+	inputAbs, err := filepath.Abs(inputPath)
+	if err != nil {
+		return fmt.Errorf("resolve input path: %w", err)
+	}
+	outputAbs, err := filepath.Abs(outputPath)
+	if err != nil {
+		return fmt.Errorf("resolve output path: %w", err)
+	}
+	if inputAbs == outputAbs {
+		return errors.New("output path must differ from the input path")
+	}
+	if info, err := os.Stat(outputPath); err == nil {
+		if info.IsDir() {
+			return errors.New("output path refers to a directory")
+		}
+		inputInfo, statErr := input.Stat()
+		if statErr == nil && os.SameFile(inputInfo, info) {
+			return errors.New("output path must not refer to the input file")
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect output path: %w", err)
+	}
+	if _, err := os.Stat(filepath.Dir(outputPath)); err != nil {
+		return fmt.Errorf("output directory is not available: %w", err)
+	}
+	return nil
+}
+
+func writeBatchOutput(inputPath string, input *os.File, outputPath string, stdout io.Writer, data []byte) error {
+	if outputPath == "" {
+		_, err := stdout.Write(data)
+		return err
+	}
+	if err := validateBatchOutputPath(inputPath, input, outputPath); err != nil {
+		return err
+	}
+	outputPath = filepath.Clean(outputPath)
+	temporary, err := os.CreateTemp(filepath.Dir(outputPath), ".ams-geocode-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if _, err := temporary.Write(data); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temporaryPath, outputPath)
 }
 
 func doGeocodeRequest(client *httpclient.Client, token, query string) (int, []byte, error) {
