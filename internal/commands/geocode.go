@@ -135,7 +135,7 @@ func NewGeocodeCommand() Command {
 			}
 
 			if options.File != "" {
-				return runGeocodeBatchOptions(options.File, options.Limit, options.Concurrency, options.JSON, options.CSV, options.Output, options.MaxQueries, token.Value, client, stdout, stderr)
+				return runGeocodeBatch(options.File, options.Limit, options.Concurrency, options.JSON, options.CSV, options.Output, options.MaxQueries, token.Value, client, stdout, stderr)
 			}
 
 			query := strings.Join(options.Query, " ")
@@ -172,11 +172,7 @@ func NewGeocodeCommand() Command {
 	}
 }
 
-func runGeocodeBatch(path string, limit int, concurrency int, jsonOut bool, token string, client *httpclient.Client, stdout, stderr io.Writer) int {
-	return runGeocodeBatchOptions(path, limit, concurrency, jsonOut, false, "", 10000, token, client, stdout, stderr)
-}
-
-func runGeocodeBatchOptions(path string, limit, concurrency int, jsonOut, csvOut bool, outputPath string, maxQueries int, token string, client *httpclient.Client, stdout, stderr io.Writer) int {
+func runGeocodeBatch(path string, limit, concurrency int, jsonOut, csvOut bool, outputPath string, maxQueries int, token string, client *httpclient.Client, stdout, stderr io.Writer) int {
 	file, cleanPath, err := openBatchInput(path)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
