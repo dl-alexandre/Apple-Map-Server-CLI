@@ -4,8 +4,8 @@ import (
 	"os"
 
 	"github.com/dl-alexandre/Apple-Map-Server-CLI/internal/app"
-	fleetcmd "github.com/dl-alexandre/Apple-Map-Server-CLI/internal/fleetcmd"
 	"github.com/dl-alexandre/Apple-Map-Server-CLI/internal/version"
+	fleetcmd "github.com/dl-alexandre/cli-tools/command"
 )
 
 func main() {
